@@ -12,6 +12,9 @@ const GUESS_SECONDS = 45;
 const VOTE_SECONDS = 90;
 const VOTE_RESULT_SECONDS = 15;
 
+// The crew must start as a majority, so imposters stay below half of the players.
+function maxImposters(n) { return Math.max(1, Math.floor((n - 1) / 2)); }
+
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
@@ -87,7 +90,9 @@ function viewFor(room, pid) {
       myVote: g.votes[pid] || null,
       alive: g.alive,
       lastVote: g.lastVote,
-      guesserId: room.phase === 'guess' ? g.imposterId : null,
+      imposterCount: g.imposterIds.length,
+      impLeft: g.imposterIds.filter((id) => g.alive.includes(id)).length,
+      guesserId: room.phase === 'guess' ? g.eliminatedId : null,
       result: room.phase === 'result' ? g.result : null,
     };
     if (room.phase === 'guess') view.game.eliminatedId = g.eliminatedId;
@@ -108,11 +113,12 @@ function connectedPlayers(room) {
 function startGame(room) {
   const { category, civWord, impWord } = S.pickWords(room.settings.category);
   const ids = room.players.map((p) => p.id);
-  const imposterId = ids[Math.floor(Math.random() * ids.length)];
+  const count = Math.min(room.settings.imposters, maxImposters(ids.length));
+  const imposterIds = S.shuffle(ids).slice(0, count);
   const words = {};
-  ids.forEach((id) => (words[id] = id === imposterId ? impWord : civWord));
+  ids.forEach((id) => (words[id] = imposterIds.includes(id) ? impWord : civWord));
   room.game = {
-    category, civWord, impWord, imposterId, words,
+    category, civWord, impWord, imposterIds, words,
     order: S.shuffle(ids),
     alive: ids.slice(),
     lastVote: null,
@@ -207,60 +213,62 @@ function finishVoting(room) {
   const { counts, eliminatedId } = S.tally(g.votes, g.alive);
   g.counts = counts;
   g.eliminatedId = eliminatedId;
-  const elimination = room.settings.mode === 'elimination';
-  if (eliminatedId === g.imposterId) {
+  const caught = !!eliminatedId && g.imposterIds.includes(eliminatedId);
+  if (caught && room.settings.guess) {
     room.phase = 'guess';
     g.endsAt = Date.now() + GUESS_SECONDS * 1000;
-    setTimer(room, GUESS_SECONDS * 1000, () => finishGame(room, null));
-  } else if (!elimination) {
-    finishGame(room, null);
+    setTimer(room, GUESS_SECONDS * 1000, () => settleVote(room, null));
+    broadcast(room);
     return;
-  } else {
-    if (eliminatedId) g.alive = g.alive.filter((id) => id !== eliminatedId);
-    if (g.alive.length <= 2) {
-      finishGame(room, null, 'Only two players are left and the imposter is still hiding. The imposter outlasted the crew!');
-      return;
-    }
-    g.lastVote = { counts, eliminatedId, remaining: g.alive.length, votes: g.votes };
-    room.phase = 'voteResult';
-    g.endsAt = Date.now() + VOTE_RESULT_SECONDS * 1000;
-    setTimer(room, VOTE_RESULT_SECONDS * 1000, () => { nextRound(room); broadcast(room); });
   }
+  settleVote(room, null);
+}
+
+// Applies the vote outcome. guess is the caught imposter's last guess, or null when there was none.
+function settleVote(room, guess) {
+  const g = room.game;
+  clearTimer(room);
+  const out = S.settleVote({
+    mode: room.settings.mode,
+    lastGuess: room.settings.guess,
+    imposterIds: g.imposterIds,
+    alive: g.alive,
+    eliminatedId: g.eliminatedId,
+    guess,
+    civWord: g.civWord,
+  });
+  if (room.settings.mode === 'elimination' && g.eliminatedId) g.alive = g.alive.filter((x) => x !== g.eliminatedId);
+  if (out.winner) return finishGame(room, out.winner, out.reason, guess);
+  g.lastVote = {
+    counts: g.counts,
+    eliminatedId: g.eliminatedId,
+    wasImposter: !!g.eliminatedId && g.imposterIds.includes(g.eliminatedId),
+    guess,
+    remaining: g.alive.length,
+    impLeft: g.imposterIds.filter((x) => g.alive.includes(x)).length,
+    votes: g.votes,
+  };
+  room.phase = 'voteResult';
+  g.endsAt = Date.now() + VOTE_RESULT_SECONDS * 1000;
+  setTimer(room, VOTE_RESULT_SECONDS * 1000, () => { nextRound(room); broadcast(room); });
   broadcast(room);
 }
 
-// guess === null means the imposter was not caught or did not (correctly) guess.
-function finishGame(room, guess, reasonOverride) {
+function finishGame(room, winner, reason, guess) {
   const g = room.game;
   clearTimer(room);
-  const caught = g.eliminatedId === g.imposterId;
-  const guessedRight = caught && guess !== null && S.sameWord(guess, g.civWord);
-  let winner, reason;
-  if (!caught) {
-    winner = 'imposter';
-    reason = reasonOverride || (g.eliminatedId
-      ? 'The group voted out an innocent player.'
-      : 'The vote ended in a tie, so nobody was caught.');
-  } else if (guessedRight) {
-    winner = 'imposter';
-    reason = 'The imposter was caught but guessed the secret word and stole the win!';
-  } else {
-    winner = 'crew';
-    reason = guess === null && caught
-      ? 'The imposter was caught and did not guess the word.'
-      : 'The imposter was caught and guessed wrong.';
-  }
   room.players.forEach((p) => {
-    if (winner === 'imposter' && p.id === g.imposterId) p.score += 2;
-    if (winner === 'crew' && p.id !== g.imposterId) p.score += 1;
+    const isImp = g.imposterIds.includes(p.id);
+    if (winner === 'imposter' && isImp) p.score += 2;
+    if (winner === 'crew' && !isImp) p.score += 1;
   });
   g.result = {
     winner, reason,
-    imposterId: g.imposterId,
+    imposterIds: g.imposterIds,
     eliminatedId: g.eliminatedId,
     civWord: g.civWord,
     impWord: g.impWord,
-    guess,
+    guess: guess === undefined ? null : guess,
     counts: g.counts || {},
     votes: g.votes,
   };
@@ -340,7 +348,7 @@ io.on('connection', (socket) => {
     const code = makeCode();
     const r = {
       code, hostId: null, players: [], phase: 'lobby', game: null, timer: null,
-      settings: { discussion: 90, category: '', mode: 'single' },
+      settings: { discussion: 90, category: '', mode: 'single', imposters: 1, guess: true },
     };
     const player = { id: crypto.randomUUID(), name: nm, socketId: null, connected: true, score: 0 };
     r.players.push(player);
@@ -384,8 +392,14 @@ io.on('connection', (socket) => {
     if (!isHost() || room.phase !== 'lobby' || !s) return;
     const discussion = Math.max(30, Math.min(300, parseInt(s.discussion, 10) || 90));
     const category = S.WORDS[s.category] ? s.category : '';
-    const mode = s.mode === 'elimination' ? 'elimination' : 'single';
-    room.settings = { discussion, category, mode };
+    const cur = room.settings;
+    const imposters = s.imposters === undefined
+      ? cur.imposters
+      : Math.max(1, Math.min(maxImposters(MAX_PLAYERS), parseInt(s.imposters, 10) || 1));
+    const guess = s.guess === undefined ? cur.guess : s.guess === true || s.guess === 'true';
+    // One vote cannot catch several imposters, so more than one means elimination rounds.
+    const mode = imposters > 1 || s.mode === 'elimination' ? 'elimination' : 'single';
+    room.settings = { discussion, category, mode, imposters, guess };
     broadcast(room);
   }));
 
@@ -412,7 +426,7 @@ io.on('connection', (socket) => {
     if (room.phase === 'reveal') beginClues(room);
     else if (room.phase === 'discussion') { clearTimer(room); beginVoting(room); return; }
     else if (room.phase === 'voting') return finishVoting(room);
-    else if (room.phase === 'guess') return finishGame(room, null);
+    else if (room.phase === 'guess') return settleVote(room, null);
     else if (room.phase === 'voteResult') nextRound(room);
     else return;
     broadcast(room);
@@ -479,8 +493,8 @@ io.on('connection', (socket) => {
   }));
 
   socket.on('guess', inRoom((text) => {
-    if (room.phase !== 'guess' || room.game.imposterId !== pid) return;
-    finishGame(room, String(text || '').trim().slice(0, 60) || '');
+    if (room.phase !== 'guess' || room.game.eliminatedId !== pid) return;
+    settleVote(room, String(text || '').trim().slice(0, 60) || '');
   }));
 
   socket.on('playAgain', inRoom(() => {

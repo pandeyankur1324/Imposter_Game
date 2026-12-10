@@ -59,6 +59,12 @@ async function open() {
     assert(a.text().includes('vote one player out'), 'host can pick elimination mode');
     assert(!a.text().includes('Clue rounds'), 'no round-count setting online');
     assert(b.text().includes('vote every round'), 'other players see the mode');
+    assert.strictEqual(a.d.querySelector('[data-draft=imposters]').options.length, 1, 'only one imposter fits 3 players');
+    const gsel = a.d.querySelector('[data-draft=guess]');
+    gsel.value = 'false';
+    gsel.dispatchEvent(new a.dom.window.Event('change', { bubbles: true }));
+    await sleep(400);
+    assert(b.text().includes('Last guess: off') && b.text().includes('1 imposter'), 'others see imposter and guess options: ' + b.text().slice(0, 300));
     a.click('Start game');
     await sleep(500);
     for (const p of [a, b, c]) {
@@ -150,6 +156,44 @@ async function open() {
     assert(/WINS/.test(e.text()), 'local elimination ends: ' + e.text().slice(0, 150));
     assert(e.errors.length === 0, 'no errors: ' + e.errors);
     console.log('local elimination UI ok (' + cycles + ' votes)');
+    // Local game with two imposters and no last guess
+    const m = await open();
+    m.click('Play by passing the device');
+    const stepUp = () => m.d.querySelector('.stepper button:last-child').click();
+    stepUp(); stepUp();
+    const isel = m.d.querySelector('[data-draft=limposters]');
+    assert.strictEqual(isel.options.length, 2, 'five players allow two imposters');
+    isel.value = '2';
+    isel.dispatchEvent(new m.dom.window.Event('change', { bubbles: true }));
+    const gs = m.d.querySelector('[data-draft=lguess]');
+    gs.value = 'false';
+    gs.dispatchEvent(new m.dom.window.Event('change', { bubbles: true }));
+    const modeSel = Array.from(m.d.querySelectorAll('select')).find((x) => x.querySelector('option[value=elimination]'));
+    assert(modeSel.disabled && modeSel.value === 'elimination', 'several imposters force elimination');
+    m.click('Start game');
+    for (let i = 0; i < 5; i++) { m.click('show my word'); m.click(i === 4 ? 'start the clues' : 'pass it on'); }
+    let rounds = 0;
+    while (!/CREW WINS|IMPOSTERS WIN/.test(m.text()) && rounds < 8) {
+      rounds++;
+      assert(m.text().includes('Clue time'), 'multi cycle ' + rounds + ': ' + m.text().slice(0, 120));
+      const left = Number(/(\d+) left/.exec(m.text())[1]);
+      for (let i = 0; i < left; i++) m.click('Done');
+      m.click('Vote now');
+      for (let i = 0; i < left; i++) {
+        m.click('let me vote');
+        m.d.querySelectorAll('.votebtn')[0].click();
+        m.click('Confirm vote');
+      }
+      assert(!m.text().includes('Submit guess'), 'no last guess when it is switched off');
+      if (m.text().includes('Next round')) {
+        assert(/imposters? still hiding/.test(m.text()), 'vote result counts imposters: ' + m.text().slice(0, 200));
+        m.click('Next round');
+      }
+    }
+    assert(/IMPOSTERS WIN|CREW WINS/.test(m.text()), 'multi local ends: ' + m.text().slice(0, 150));
+    assert(m.text().includes('Imposters'), 'result lists both imposters');
+    assert(m.errors.length === 0, 'no errors: ' + m.errors);
+    console.log('local multi-imposter UI ok (' + rounds + ' votes)');
     console.log('UI TESTS PASSED');
   } catch (e) {
     console.error('UI TEST FAILED:', e.message);

@@ -197,7 +197,42 @@
     return null;
   }
 
-  const api = { WORDS, shuffle, pickWords, normalize, sameWord, tally, clueProblem };
+  // What a finished vote means. Returns { winner, reason } when the game is over,
+  // otherwise { alive } with the players who carry on to the next round.
+  // guess is the caught imposter's last guess, or null when there was none.
+  function settleVote({ mode, lastGuess, imposterIds, alive, eliminatedId, guess, civWord }) {
+    const caught = !!eliminatedId && imposterIds.includes(eliminatedId);
+    const stole = caught && guess !== null && sameWord(guess, civWord);
+    const several = imposterIds.length > 1;
+    const caughtReason = !lastGuess ? 'The imposter was caught!'
+      : guess === null ? 'The imposter was caught and did not guess the word.'
+        : 'The imposter was caught and guessed wrong.';
+
+    if (mode !== 'elimination') {
+      if (!caught) {
+        return { winner: 'imposter', reason: eliminatedId ? 'The group voted out an innocent player.' : 'The vote ended in a tie, so nobody was caught.' };
+      }
+      if (stole) return { winner: 'imposter', reason: 'The imposter was caught but guessed the secret word and stole the win!' };
+      return { winner: 'crew', reason: caughtReason };
+    }
+
+    if (stole) return { winner: 'imposter', reason: 'An imposter was caught but guessed the secret word and stole the win!' };
+    const left = eliminatedId ? alive.filter((x) => x !== eliminatedId) : alive.slice();
+    const impLeft = imposterIds.filter((x) => left.includes(x)).length;
+    const crewLeft = left.length - impLeft;
+    if (impLeft === 0) return { winner: 'crew', reason: several ? 'Every imposter has been caught!' : caughtReason };
+    if (impLeft >= crewLeft) {
+      return {
+        winner: 'imposter',
+        reason: several
+          ? 'The imposters now match the crew in number. The imposters took over!'
+          : 'Only two players are left and the imposter is still hiding. The imposter outlasted the crew!',
+      };
+    }
+    return { alive: left };
+  }
+
+  const api = { WORDS, shuffle, pickWords, normalize, sameWord, tally, clueProblem, settleVote };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ImposterShared = api;
 })(typeof window !== 'undefined' ? window : globalThis);

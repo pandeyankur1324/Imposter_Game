@@ -149,6 +149,68 @@ async function elimination(names, catchAtCycle, guessRight) {
   }
 }
 
+// Several imposters and/or no last guess. plan: one entry per vote cycle.
+async function multi(names, settings, plan, expectCount) {
+  const players = names.map(client);
+  const host = players[0];
+  const created = await host.emit('create', { name: names[0] });
+  for (const p of players.slice(1)) assert((await p.emit('join', { name: p.name, code: created.code })).ok);
+  host.s.emit('settings', Object.assign({ discussion: 30, category: '', mode: 'single' }, settings));
+  await host.until((s) => s.settings.imposters === settings.imposters && s.settings.guess === settings.guess);
+  if (settings.imposters > 1) assert.strictEqual(host.state.settings.mode, 'elimination', 'several imposters force elimination');
+  await host.emit('start');
+  await Promise.all(players.map((p) => p.until((s) => s.phase === 'reveal')));
+  const words = players.map((p) => p.state.game.myWord);
+  const counts = {};
+  words.forEach((w) => (counts[w] = (counts[w] || 0) + 1));
+  const civWord = Object.keys(counts).find((w) => counts[w] === Math.max(...Object.values(counts)));
+  const imps = players.filter((p, i) => words[i] !== civWord);
+  assert.strictEqual(imps.length, expectCount, 'imposter count');
+  assert.strictEqual(host.state.game.imposterCount, expectCount, 'public imposter count');
+  assert(!JSON.stringify(host.state).includes('imposterId'), 'imposters not leaked');
+  players.forEach((p) => p.s.emit('ready'));
+  let n = 0;
+  for (let cycle = 1; cycle <= plan.length; cycle++) {
+    const step = plan[cycle - 1];
+    await Promise.all(players.map((p) => p.until((s) => s.phase === 'clues' && s.game.round === cycle)));
+    const alive = players.filter((p) => host.state.game.alive.includes(p.state.me));
+    for (let i = 0; i < alive.length; i++) {
+      const cur = players.find((p) => p.state.me === host.state.game.currentTurnId);
+      assert((await cur.emit('clue', 'm' + n++)).ok);
+      await host.until((s) => s.game.clues.length === n);
+    }
+    await host.until((s) => s.phase === 'discussion');
+    alive.forEach((p) => p.s.emit('wantVote', true));
+    await Promise.all(players.map((p) => p.until((s) => s.phase === 'voting')));
+    const victim = step.vote === 'imp' ? alive.find((p) => imps.includes(p)) : alive.find((p) => !imps.includes(p));
+    for (const v of alive) {
+      const target = v === victim ? alive.find((p) => p !== v) : victim;
+      assert((await v.emit('vote', target.state.me)).ok);
+    }
+    await host.until((s) => s.phase !== 'voting');
+    if (step.guess) {
+      assert.strictEqual(host.state.phase, 'guess', 'caught imposter gets a guess');
+      assert.strictEqual(host.state.game.guesserId, victim.state.me);
+      victim.s.emit('guess', step.guess === 'right' ? civWord : 'wrong');
+      await host.until((s) => s.phase !== 'guess');
+    } else {
+      assert.notStrictEqual(host.state.phase, 'guess', 'no guess phase when guessing is off or a crew member was voted out');
+    }
+    if (step.winner) {
+      assert.strictEqual(host.state.phase, 'result');
+      const r = host.state.game.result;
+      assert.strictEqual(r.winner, step.winner, 'winner: ' + r.reason);
+      assert.deepStrictEqual(r.imposterIds.slice().sort(), imps.map((p) => p.state.me).sort(), 'result lists every imposter');
+      return r;
+    }
+    assert.strictEqual(host.state.phase, 'voteResult');
+    assert.strictEqual(host.state.game.lastVote.wasImposter, step.vote === 'imp');
+    assert.strictEqual(host.state.game.lastVote.impLeft, expectCount - (step.vote === 'imp' ? 1 : 0));
+    host.s.emit('forceContinue');
+  }
+  assert.fail('plan ended without a result');
+}
+
 (async () => {
   const srv = spawn(process.execPath, ['server.js'], { env: { ...process.env, PORT }, stdio: 'pipe' });
   await new Promise((r) => srv.stdout.on('data', (d) => String(d).includes('running') && r()));
@@ -201,6 +263,22 @@ async function elimination(names, catchAtCycle, guessRight) {
     console.log('elimination ok: crew catches imposter in round 2, wrong guess');
     assert.strictEqual(await elimination(['G1', 'G2', 'G3', 'G4'], 2, true), 2);
     console.log('elimination ok: imposter steals the win after being caught in round 2');
+
+    // Several imposters, with and without the last guess.
+    let mr = await multi(['H1', 'H2', 'H3', 'H4', 'H5'], { imposters: 2, guess: false }, [{ vote: 'imp' }, { vote: 'imp', winner: 'crew' }], 2);
+    assert.strictEqual(mr.reason, 'Every imposter has been caught!');
+    console.log('multi ok: crew wins by catching both imposters, no guesses');
+    mr = await multi(['I1', 'I2', 'I3', 'I4', 'I5'], { imposters: 2, guess: true }, [{ vote: 'imp', guess: 'right', winner: 'imposter' }], 2);
+    console.log('multi ok: a caught imposter steals the win with the right guess');
+    mr = await multi(['J1', 'J2', 'J3', 'J4', 'J5'], { imposters: 2, guess: true }, [{ vote: 'imp', guess: 'wrong' }, { vote: 'imp', guess: 'wrong', winner: 'crew' }], 2);
+    console.log('multi ok: wrong guesses do not save the imposters');
+    mr = await multi(['K1', 'K2', 'K3', 'K4', 'K5'], { imposters: 2, guess: true }, [{ vote: 'crew', winner: 'imposter' }], 2);
+    console.log('multi ok: imposters win once they match the crew in number');
+    mr = await multi(['L1', 'L2', 'L3', 'L4'], { imposters: 1, guess: false }, [{ vote: 'imp', winner: 'crew' }], 1);
+    assert.strictEqual(mr.reason, 'The imposter was caught!');
+    console.log('single imposter ok: no last guess when it is switched off');
+    await multi(['M1', 'M2', 'M3'], { imposters: 5, guess: true }, [{ vote: 'crew', winner: 'imposter' }], 1);
+    console.log('imposter count is capped so the crew stays the majority');
 
     // Reconnect mid-session keeps identity.
     const old = players[2].state.me;

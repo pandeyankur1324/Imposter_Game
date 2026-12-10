@@ -19,16 +19,29 @@ A real-time multiplayer party word game for phones and laptops. One player is se
 - **Single vote:** one vote decides the game.
 - **Elimination:** the voted-out player is removed and another clue round starts, until the imposter is caught or only two players remain.
 
+### Several imposters
+
+The host can set more than one imposter. The limit keeps the crew in the majority: up to `(players - 1) / 2`, rounded down, so 5 players allow 2 imposters and 7 allow 3. Imposters all share the same odd word, and nobody is told who they are. The crew is told how many there are.
+
+More than one imposter always plays in elimination mode, because a single vote can't catch several people.
+
+- The crew wins when every imposter has been voted out.
+- The imposters win when they match the crew in number, or when a caught imposter guesses the crew's word.
+
+### Last guess
+
+When an imposter is caught, they can get one guess at the crew's word, and a correct guess steals the win for the imposters. The host can turn this off, in which case a caught imposter is simply out.
+
 ### Scoring
 
 - Crew wins: each crew member scores 1 point.
-- Imposter wins: the imposter scores 2 points.
+- Imposters win: each imposter scores 2 points.
 
 Scores carry over between rounds in the same room, so you can keep playing with "Play again".
 
 ### Host options
 
-The host picks the discussion time (30 to 300 seconds), the word category (or random), and the mode. The host can also skip a stuck turn or move the game on.
+Before the game starts, the host picks the number of imposters, whether a caught imposter gets a last guess, the mode, the discussion time (30 to 300 seconds), and the word category (or random). The same options are on the setup screen of pass-the-device mode. The host can also skip a stuck turn or move the game on.
 
 ## Features
 

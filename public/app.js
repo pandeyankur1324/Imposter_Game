@@ -265,11 +265,12 @@
 
   function enterAnimate(key) {
     const late = /:result:/.test(key);
+    const base = revealMs() / 1000 + 's';
     let n = 0;
     Array.from(app.children).forEach((el) => {
       if (el.dataset.key === 'top') return;
       el.style.setProperty('--i', Math.min(n, 10));
-      el.style.setProperty('--base', late && n > 0 ? '2.5s' : '0s');
+      el.style.setProperty('--base', late && n > 0 ? base : '0s');
       n++;
       el.classList.remove('enter');
       void el.offsetWidth;
@@ -289,7 +290,7 @@
     clearTimeout(fxTimer);
     fxTimer = setTimeout(() => {
       if (won) { confetti(); sfx.win(); buzz([60, 40, 60, 40, 120]); } else { lossFx(); sfx.lose(); buzz(250); }
-    }, 2500);
+    }, revealMs());
   }
 
   // Word-pair teaser on the home screen.
@@ -361,7 +362,7 @@
     } else if (phaseChanged && st.phase === 'voting') sfx.vote();
     else if (phaseChanged && st.phase === 'reveal') buzz(40);
     if (phaseChanged && st.phase === 'result' && g.result) {
-      const iAmImposter = g.result.imposterId === st.me;
+      const iAmImposter = g.result.imposterIds.includes(st.me);
       resultFx(g.result.winner === 'imposter' ? iAmImposter : !iAmImposter);
     }
     if (pg && g.chat.length > pg.chat.length) {
@@ -431,30 +432,41 @@
   }
 
   // Slot-machine style reveal that lands on the imposter.
+  // One reel per imposter, each landing a little after the previous one.
   function suspenseCard(res, nameOf, ids) {
-    const others = ids.filter((id) => id !== res.imposterId);
-    const order = Sh.shuffle(others).concat(Sh.shuffle(others), [res.imposterId]);
+    const many = res.imposterIds.length > 1;
     return h('div', { class: 'card suspense' },
-      h('div', { class: 'muted' }, 'And the imposter was...'),
-      h('div', { class: 'slot' },
-        h('div', { class: 'reel', style: '--n:' + (order.length - 1) },
-          order.map((id) => h('div', { class: 'reel-item' }, avatar(nameOf(id), 'lg'), nameOf(id))))));
+      h('div', { class: 'muted' }, many ? 'And the imposters were...' : 'And the imposter was...'),
+      res.imposterIds.map((imp, i) => {
+        const others = ids.filter((id) => id !== imp);
+        const order = Sh.shuffle(others).concat(Sh.shuffle(others), [imp]);
+        return h('div', { class: 'slot', style: '--ld:' + (2.5 + i * 0.5) + 's' },
+          h('div', { class: 'reel', style: '--n:' + (order.length - 1) + ';--sd:' + (0.3 + i * 0.5) + 's' },
+            order.map((id) => h('div', { class: 'reel-item' }, avatar(nameOf(id), 'lg'), nameOf(id)))));
+      }));
+  }
+
+  // How long the name reels take before the win banner and effects play.
+  function revealMs() {
+    const res = mode === 'online' ? S && S.game && S.game.result : L && L.game && L.game.result;
+    return 2500 + 500 * Math.max(0, (res ? res.imposterIds.length : 1) - 1);
   }
 
   function resultBlock(res, nameOf, ids) {
     const crew = res.winner === 'crew';
+    const many = res.imposterIds.length > 1;
     const rows = ids.map((id) => ({ name: nameOf(id), n: res.counts[id] || 0 })).sort((a, b) => b.n - a.n);
     return [
       suspenseCard(res, nameOf, ids),
       h('div', { class: 'banner-result ' + (crew ? 'crew' : 'imp') },
         icon(crew ? 'trophy' : 'ghost', 'bico'),
-        h('h2', null, crew ? 'CREW WINS' : 'IMPOSTER WINS'),
+        h('h2', null, crew ? 'CREW WINS' : many ? 'IMPOSTERS WIN' : 'IMPOSTER WINS'),
         h('p', null, res.reason)),
       h('div', { class: 'card' },
         h('h3', null, 'The reveal'),
         h('div', { class: 'reveal-grid' },
-          h('div', null, h('div', { class: 'muted small' }, 'Imposter'), h('div', { class: 'v' }, nameOf(res.imposterId))),
-          h('div', null, h('div', { class: 'muted small' }, 'Voted out'), h('div', { class: 'v' }, res.eliminatedId != null ? nameOf(res.eliminatedId) : 'Nobody (tie)')),
+          h('div', null, h('div', { class: 'muted small' }, many ? 'Imposters' : 'Imposter'), h('div', { class: 'v' }, res.imposterIds.map(nameOf).join(', '))),
+          h('div', null, h('div', { class: 'muted small' }, many ? 'Last voted out' : 'Voted out'), h('div', { class: 'v' }, res.eliminatedId != null ? nameOf(res.eliminatedId) : 'Nobody (tie)')),
           h('div', null, h('div', { class: 'muted small' }, 'Crew word'), h('div', { class: 'v' }, res.civWord)),
           h('div', null, h('div', { class: 'muted small' }, 'Imposter word'), h('div', { class: 'v' }, res.impWord))),
         res.guess != null ? h('p', { class: 'center' }, 'Imposter guessed: ', h('b', null, res.guess || '(nothing)')) : null),
@@ -462,6 +474,15 @@
         h('h3', null, 'Votes'),
         voteRows(rows)),
     ];
+  }
+
+  function voteResultText(name, out, wasImp, impLeft, remaining, many) {
+    const a = many ? 'an' : 'the';
+    const head = !out ? 'The vote was tied, so everyone stays.' : wasImp ? name + ' was ' + a + ' imposter!' : name + ' was NOT ' + a + ' imposter.';
+    const tail = many
+      ? ' ' + plural(impLeft, 'imposter') + ' still hiding among the ' + remaining + ' players left.'
+      : ' The imposter is still among the ' + remaining + ' players left.';
+    return head + tail;
   }
 
   // 3D flip card. Flipping happens in place so the animation is never interrupted by a re-render.
@@ -577,7 +598,9 @@
           tags: [p.id === S.hostId ? { text: 'host', cls: 'host' } : null, p.id === S.me ? { text: 'you' } : null].filter(Boolean),
         })))));
       out.push(sec('settings', { s: S.settings, host: isHost, n: full }, isHost ? settingsCard() : h('div', { class: 'card muted small center' },
-        modeLabel(S.settings.mode) + '  |  Discussion: ' + S.settings.discussion + 's  |  Category: ' + (S.settings.category || 'random'))));
+        modeLabel(S.settings.mode) + '  |  ' + plural(Math.min(S.settings.imposters, maxImposters(full)), 'imposter')
+        + '  |  Last guess: ' + (S.settings.guess ? 'on' : 'off')
+        + '  |  Discussion: ' + S.settings.discussion + 's  |  Category: ' + (S.settings.category || 'random'))));
       out.push(sec('startbtn', { host: isHost, n: full }, isHost
         ? h('button', { class: 'btn primary', disabled: full < S.minPlayers, onclick: () => socket.emit('start', null, (r) => r && r.error && toast(r.error)) },
           full < S.minPlayers ? 'Need ' + S.minPlayers + '+ players (' + full + ')' : 'Start game')
@@ -606,7 +629,9 @@
       out.push(
         sec('intro', null, h('div', { class: 'card' },
           h('h2', null, 'Your secret word'),
-          h('p', { class: 'muted' }, 'Everyone has a word from this category. Someone\'s word is a little different. Give clues that prove you know your word without saying it.'))),
+          h('p', { class: 'muted' }, g.imposterCount > 1
+            ? 'Everyone has a word from this category. ' + g.imposterCount + ' players have a word that is a little different. Give clues that prove you know your word without saying it.'
+            : 'Everyone has a word from this category. Someone\'s word is a little different. Give clues that prove you know your word without saying it.'))),
         myWordCard(),
         sec('readybtn', { r: me.ready, w: waiting, host: isHost }, h('div', { class: 'card' },
           me.ready
@@ -628,8 +653,9 @@
     if (S.phase === 'clues') {
       const myTurn = turnId === S.me;
       out.push(
-        sec('clueinfo', { r: g.round, a: g.alive.length }, h('div', { class: 'card' },
-          h('div', { class: 'row' }, h('h2', null, 'Clue time'), h('span', { class: 'chip fixed' }, S.settings.mode === 'elimination' ? 'Round ' + g.round + '  |  ' + g.alive.length + ' left' : 'Round ' + g.round)))),
+        sec('clueinfo', { r: g.round, a: g.alive.length, i: g.impLeft }, h('div', { class: 'card' },
+          h('div', { class: 'row' }, h('h2', null, 'Clue time'), h('span', { class: 'chip fixed' }, S.settings.mode === 'elimination' ? 'Round ' + g.round + '  |  ' + g.alive.length + ' left' : 'Round ' + g.round)),
+          g.imposterCount > 1 ? h('p', { class: 'muted small' }, 'Hunting ' + g.imposterCount + ' imposters. Still hiding: ' + g.impLeft) : null)),
         myWordCard(),
         sec('clueinput', { my: myTurn, t: turnId, host: isHost }, h('div', { class: 'card' + (myTurn ? ' yourturn' : '') },
           myTurn
@@ -709,9 +735,7 @@
       out.push(
         sec('vr', [lv, g.endsAt], h('div', { class: 'card' },
           h('div', { class: 'row' }, h('h2', null, lv.eliminatedId ? nameOf(lv.eliminatedId) + ' is out!' : 'Tie - nobody is out'), h('div', { class: 'fixed' }, ring(g.endsAt, RESULT_SECONDS))),
-          h('p', null, lv.eliminatedId
-            ? nameOf(lv.eliminatedId) + ' was NOT the imposter. The imposter is still among the ' + lv.remaining + ' players left.'
-            : 'The vote was tied, so everyone stays. The imposter is still among the ' + lv.remaining + ' players left.'),
+          h('p', null, voteResultText(lv.eliminatedId ? nameOf(lv.eliminatedId) : '', !!lv.eliminatedId, lv.wasImposter, lv.impLeft, lv.remaining, g.imposterCount > 1)),
           voteRows(rows))),
         sec('board', { c: g.clues }, clueBoard(g.order, g.clues, 0, null, null, nameOf)),
         hostBtn('nextround', 'Next round', 'forceContinue', 'primary'),
@@ -726,13 +750,13 @@
           imGuesser
             ? [
               h('h2', null, 'You were caught!'),
-              h('p', { class: 'muted' }, 'You were the imposter, and your word was different from the crew\'s. You get one guess at the crew\'s secret word. Get it right and you steal the win.'),
+              h('p', { class: 'muted' }, 'You were ' + (g.imposterCount > 1 ? 'an' : 'the') + ' imposter, and your word was different from the crew\'s. You get one guess at the crew\'s secret word. Get it right and you steal the win for the imposters.'),
               h('div', { class: 'chip' }, 'Category: ' + g.category + '  |  Your word: ' + g.myWord),
               textInput('guess', { maxlength: 60, placeholder: 'The crew\'s word...', onkeydown: onEnter(sendGuess) }),
               h('button', { class: 'btn primary', onclick: sendGuess }, 'Submit guess'),
             ]
             : [
-              h('h2', null, nameOf(g.guesserId) + ' was the imposter!'),
+              h('h2', null, nameOf(g.guesserId) + ' was ' + (g.imposterCount > 1 ? 'an' : 'the') + ' imposter!'),
               h('p', { class: 'muted' }, 'The group caught them, but they get one last guess at the crew\'s word. If they get it right, they steal the win...'),
             ],
           h('div', { class: 'center' }, ring(g.endsAt, GUESS_SECONDS)))),
@@ -761,24 +785,53 @@
   const MODES = [['single', 'Surviving one vote (classic)'], ['elimination', 'Surviving until 2 are left (vote every round)']];
   const modeLabel = (m) => (MODES.find((x) => x[0] === m) || MODES[0])[1];
 
+  // The crew must start as a majority, so imposters stay below half of the players.
+  const maxImposters = (n) => Math.max(1, Math.floor((n - 1) / 2));
+  const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+  const GUESS_OPTIONS = [['true', 'Caught imposter gets one last guess at the crew word'], ['false', 'No guess: once caught, they are out']];
+
+  function modeHelp(mode, imposters) {
+    if (imposters > 1) {
+      return 'Several imposters means elimination rounds. After each clue round the group can vote one player out. The crew wins when every imposter is caught, and the imposters win when they match the crew in number.';
+    }
+    return mode === 'elimination'
+      ? 'After each clue round the group can vote one player out, or play another clue round. It goes on until the imposter is caught or only 2 players are left.'
+      : 'After each clue round the group can vote or play another clue round. There is only one vote. If the imposter is not caught in it, the imposter wins.';
+  }
+
   function settingsCard() {
     const s = S.settings;
+    const max = maxImposters(S.players.length);
+    const imposters = Math.min(s.imposters, max);
     if (drafts.discussion == null) drafts.discussion = String(s.discussion);
     if (drafts.category == null) drafts.category = s.category;
     if (drafts.mode == null) drafts.mode = s.mode;
-    const push = () => socket.emit('settings', { discussion: drafts.discussion, category: drafts.category, mode: drafts.mode });
-    const sel = (key, options) => {
-      const el = selectInput(key, options, String(s[key]));
-      el.value = String(s[key]);
+    if (drafts.imposters == null) drafts.imposters = String(s.imposters);
+    if (drafts.guess == null) drafts.guess = String(s.guess);
+    const push = () => {
+      if (Number(drafts.imposters) > 1) drafts.mode = 'elimination';
+      socket.emit('settings', {
+        discussion: drafts.discussion, category: drafts.category, mode: drafts.mode,
+        imposters: Number(drafts.imposters) || 1, guess: drafts.guess !== 'false',
+      });
+    };
+    const sel = (key, options, shown) => {
+      const value = shown != null ? shown : String(s[key]);
+      const el = selectInput(key, options, value);
+      el.value = value;
       el.addEventListener('change', push);
       return el;
     };
+    const impOptions = Array.from({ length: max }, (_, i) => [String(i + 1), plural(i + 1, 'imposter')]);
+    const modeSel = sel('mode', MODES);
+    if (imposters > 1) modeSel.disabled = true;
     return h('div', { class: 'card' },
       h('h3', null, 'Game settings'),
-      h('div', { class: 'field' }, h('label', null, 'Imposter wins when...'), sel('mode', MODES)),
-      h('p', { class: 'muted small' }, s.mode === 'elimination'
-        ? 'After each clue round the group can vote one player out, or play another clue round. It goes on until the imposter is caught or only 2 players are left.'
-        : 'After each clue round the group can vote or play another clue round. There is only one vote. If the imposter is not caught in it, the imposter wins.'),
+      h('div', { class: 'field' }, h('label', null, 'Number of imposters'), sel('imposters', impOptions, String(imposters))),
+      h('p', { class: 'muted small' }, 'With ' + plural(S.players.length, 'player') + ' you can have up to ' + plural(max, 'imposter') + '. Invite more friends to unlock more.'),
+      h('div', { class: 'field' }, h('label', null, 'When an imposter is caught...'), sel('guess', GUESS_OPTIONS, String(s.guess))),
+      h('div', { class: 'field' }, h('label', null, 'Imposter wins when...'), modeSel),
+      h('p', { class: 'muted small' }, modeHelp(s.mode, imposters)),
       h('div', { class: 'field' }, h('label', null, 'Category'),
         sel('category', [['', 'Random']].concat(Object.keys(Sh.WORDS).map((c) => [c, c])))),
       h('div', { class: 'field' }, h('label', null, 'Discussion time after each clue round'), sel('discussion', [['45', '45 sec'], ['90', '90 sec'], ['150', '2.5 min'], ['300', '5 min']])));
@@ -812,7 +865,7 @@
 
   // ---------- LOCAL (pass the device) ----------
   function startLocalSetup() {
-    L = L || { names: ['Player 1', 'Player 2', 'Player 3'], category: '', mode: 'single' };
+    L = L || { names: ['Player 1', 'Player 2', 'Player 3'], category: '', mode: 'single', imposters: 1, guess: true };
     L.step = 'setup';
     mode = 'local';
     render();
@@ -844,12 +897,26 @@
         h('div', { class: 'field' }, h('label', null, 'Category'),
           h('select', { value: L.category, onchange: (e) => { L.category = e.target.value; } },
             [['', 'Random']].concat(Object.keys(Sh.WORDS).map((c) => [c, c])).map(([v, l]) => h('option', { value: v }, l)))),
+        h('div', { class: 'field' }, h('label', null, 'Number of imposters'),
+          h('select', {
+            'data-draft': 'limposters',
+            value: String(localImposters()),
+            onchange: (e) => { L.imposters = Number(e.target.value); if (L.imposters > 1) L.mode = 'elimination'; render(); },
+          }, Array.from({ length: maxImposters(n) }, (_, i) => h('option', { value: String(i + 1) }, plural(i + 1, 'imposter'))))),
+        h('p', { class: 'muted small' }, 'With ' + plural(n, 'player') + ' you can have up to ' + plural(maxImposters(n), 'imposter') + '. Add players to unlock more.'),
+        h('div', { class: 'field' }, h('label', null, 'When an imposter is caught...'),
+          h('select', { 'data-draft': 'lguess', value: String(L.guess), onchange: (e) => { L.guess = e.target.value !== 'false'; render(); } },
+            GUESS_OPTIONS.map(([v, l]) => h('option', { value: v }, l)))),
         h('div', { class: 'field' }, h('label', null, 'Imposter wins when...'),
-          h('select', { value: L.mode, onchange: (e) => { L.mode = e.target.value; render(); } },
-            MODES.map(([v, l]) => h('option', { value: v }, l)))),
-        h('p', { class: 'muted small' }, L.mode === 'elimination'
-          ? 'After each clue round you choose: vote now, or play another clue round. Each vote knocks one player out, and it goes on until the imposter is caught or only 2 players are left.'
-          : 'After each clue round you choose: vote now, or play another clue round. There is only one vote. If the imposter is not caught in it, the imposter wins.'),
+          h('select', {
+            value: L.mode, disabled: localImposters() > 1,
+            onchange: (e) => { L.mode = e.target.value; render(); },
+          }, MODES.map(([v, l]) => h('option', { value: v }, l)))),
+        h('p', { class: 'muted small' }, localImposters() > 1
+          ? 'Several imposters means elimination rounds. After each clue round you choose: vote now, or play another clue round. The crew wins when every imposter is caught, and the imposters win when they match the crew in number.'
+          : L.mode === 'elimination'
+            ? 'After each clue round you choose: vote now, or play another clue round. Each vote knocks one player out, and it goes on until the imposter is caught or only 2 players are left.'
+            : 'After each clue round you choose: vote now, or play another clue round. There is only one vote. If the imposter is not caught in it, the imposter wins.'),
         h('button', { class: 'btn primary', onclick: localStart }, 'Start game')));
     }
 
@@ -922,16 +989,17 @@
       const rows = g.alive.concat(out ? [Number(lv.eliminated)] : []).map((i) => ({ n: nameOf(i), c: lv.counts[String(i)] || 0 })).sort((x, y) => y.c - x.c);
       return wrap(h('div', { class: 'card' },
         h('h2', null, out ? nameOf(lv.eliminated) + ' is out!' : 'Tie - nobody is out'),
-        h('p', null, (out ? nameOf(lv.eliminated) + ' was NOT the imposter.' : 'The vote was tied, so everyone stays.') + ' The imposter is still among the ' + g.alive.length + ' players left.'),
+        h('p', null, voteResultText(out ? nameOf(lv.eliminated) : '', out, lv.wasImposter, lv.impLeft, g.alive.length, g.imposters.length > 1)),
         voteRows(rows.map((r) => ({ name: r.n, n: r.c }))),
         h('button', { class: 'btn primary', onclick: localNextRound }, 'Next round')),
         clueBoard(g.order.map(String), g.clues, 0, null, null, nameOf));
     }
 
     if (L.step === 'guess') {
+      const a = g.imposters.length > 1 ? 'an' : 'the';
       return wrap(h('div', { class: 'card' },
-        h('h2', null, nameOf(g.imposter) + ' was the imposter!'),
-        h('p', { class: 'muted' }, 'Caught! But ' + nameOf(g.imposter) + ' gets one guess at the crew\'s secret word. If it\'s right, they steal the win.'),
+        h('h2', null, nameOf(g.eliminated) + ' was ' + a + ' imposter!'),
+        h('p', { class: 'muted' }, 'Caught! But ' + nameOf(g.eliminated) + ' gets one guess at the crew\'s secret word. If it\'s right, they steal the win.'),
         h('div', { class: 'chip' }, 'Category: ' + g.category),
         h('input', { type: 'text', id: 'lguess', placeholder: 'The crew\'s word...', maxlength: 60, autocomplete: 'off', onkeydown: onEnter(localGuess) }),
         h('button', { class: 'btn primary', onclick: localGuess }, 'Submit guess')));
@@ -948,15 +1016,18 @@
     return wrap();
   }
 
+  // More imposters than the crew can afford are trimmed when the player count shrinks.
+  function localImposters() { return Math.min(L.imposters, maxImposters(L.names.length)); }
+
   function localStart() {
     seen.clear();
     L.names = L.names.map((nm, i) => nm.trim() || 'Player ' + (i + 1));
     const w = Sh.pickWords(L.category);
     const n = L.names.length;
-    const imposter = Math.floor(Math.random() * n);
+    const imposters = Sh.shuffle(L.names.map((_, i) => i)).slice(0, localImposters());
     L.game = {
-      category: w.category, civWord: w.civWord, impWord: w.impWord, imposter,
-      words: L.names.map((_, i) => (i === imposter ? w.impWord : w.civWord)),
+      category: w.category, civWord: w.civWord, impWord: w.impWord, imposters,
+      words: L.names.map((_, i) => (imposters.includes(i) ? w.impWord : w.civWord)),
       order: Sh.shuffle(L.names.map((_, i) => i)),
       alive: L.names.map((_, i) => i), vi: 0, lastVote: null,
       turn: 0, round: 1, clues: [], votes: {}, result: null,
@@ -992,11 +1063,30 @@
     const { counts, eliminatedId } = Sh.tally(g.votes, g.alive.map(String));
     g.counts = counts;
     g.eliminated = eliminatedId;
-    if (eliminatedId === String(g.imposter)) { L.step = 'guess'; return render(); }
-    if (L.mode !== 'elimination') return localFinish(null);
-    if (eliminatedId != null) g.alive = g.alive.filter((i) => String(i) !== eliminatedId);
-    if (g.alive.length <= 2) return localFinish(null, 'Only two players are left and the imposter is still hiding. The imposter outlasted the crew!');
-    g.lastVote = { counts, eliminated: eliminatedId };
+    const caught = eliminatedId != null && g.imposters.map(String).includes(eliminatedId);
+    if (caught && L.guess) { L.step = 'guess'; return render(); }
+    localSettle(null);
+  }
+
+  function localSettle(guess) {
+    const g = L.game;
+    const out = Sh.settleVote({
+      mode: L.mode,
+      lastGuess: L.guess,
+      imposterIds: g.imposters.map(String),
+      alive: g.alive.map(String),
+      eliminatedId: g.eliminated,
+      guess,
+      civWord: g.civWord,
+    });
+    if (L.mode === 'elimination' && g.eliminated != null) g.alive = g.alive.filter((i) => String(i) !== g.eliminated);
+    if (out.winner) return localFinish(out.winner, out.reason, guess);
+    g.lastVote = {
+      counts: g.counts,
+      eliminated: g.eliminated,
+      wasImposter: g.eliminated != null && g.imposters.map(String).includes(g.eliminated),
+      impLeft: g.imposters.filter((i) => g.alive.includes(i)).length,
+    };
     L.step = 'voteresult';
     render();
   }
@@ -1021,26 +1111,13 @@
 
   function localGuess() {
     const el = document.getElementById('lguess');
-    localFinish(el ? el.value.trim() : '');
+    localSettle(el ? el.value.trim() : '');
   }
 
-  function localFinish(guess, reasonOverride) {
+  function localFinish(winner, reason, guess) {
     const g = L.game;
-    const caught = g.eliminated === String(g.imposter);
-    const right = caught && guess !== null && Sh.sameWord(guess, g.civWord);
-    let winner, reason;
-    if (!caught) {
-      winner = 'imposter';
-      reason = reasonOverride || (g.eliminated != null ? 'The group voted out an innocent player.' : 'The vote ended in a tie, so nobody was caught.');
-    } else if (right) {
-      winner = 'imposter';
-      reason = 'The imposter was caught but guessed the secret word and stole the win!';
-    } else {
-      winner = 'crew';
-      reason = 'The imposter was caught and guessed wrong.';
-    }
     g.result = {
-      winner, reason, imposterId: String(g.imposter), eliminatedId: g.eliminated,
+      winner, reason, imposterIds: g.imposters.map(String), eliminatedId: g.eliminated,
       civWord: g.civWord, impWord: g.impWord, guess, counts: g.counts,
     };
     L.step = 'result';
