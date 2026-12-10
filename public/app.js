@@ -3,6 +3,11 @@
   const app = document.getElementById('app');
   const socket = io();
 
+  // Mirror the server timers so the countdown rings know their full length.
+  const VOTE_SECONDS = 90;
+  const GUESS_SECONDS = 45;
+  const RESULT_SECONDS = 15;
+
   let mode = 'home'; // 'home' | 'online' | 'local'
   let S = null; // online state from server
   let L = null; // local (pass the device) state
@@ -93,13 +98,215 @@
     toastTimer = setTimeout(() => t.classList.add('hidden'), 2600);
   }
 
+  // ---------- graphics: icons, avatars, countdown ring ----------
+  const SVG = {
+    crown: '<svg viewBox="0 0 24 24"><path fill="#ffc857" stroke="#b8860b" stroke-width="1" stroke-linejoin="round" d="M3 8l4.5 4L12 4.5 16.5 12 21 8l-2 11H5z"/></svg>',
+    mask: '<svg viewBox="0 0 64 64"><path fill="currentColor" d="M32 4C17 4 8 14 8 28c0 14 8 28 24 32 16-4 24-18 24-32C56 14 47 4 32 4z"/><path fill="#14121f" d="M15 25c5-4 11-2 14 3-4 5-11 4-14-3zM49 25c-5-4-11-2-14 3 4 5 11 4 14-3z"/><path fill="none" stroke="#14121f" stroke-width="3.5" stroke-linecap="round" d="M22 43c6 5 14 5 20 0"/></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+    soundOn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4 4 0 010 6M18 6.5a8 8 0 010 11"/></svg>',
+    soundOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>',
+    trophy: '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4h10v5a5 5 0 01-10 0V4z"/><path d="M7 6H4v1.5A3.5 3.5 0 007.5 11M17 6h3v1.5a3.5 3.5 0 01-3.5 3.5M12 14v4M8 20h8"/></svg>',
+    ghost: '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20V11a7 7 0 0114 0v9l-2.3-1.6L14.4 20 12 18.4 9.6 20l-2.3-1.6z"/><circle cx="9.5" cy="11" r="1.1" fill="#fff"/><circle cx="14.5" cy="11" r="1.1" fill="#fff"/></svg>',
+  };
+
+  // Icon strings above are static, trusted markup.
+  function icon(name, cls) {
+    const el = document.createElement('span');
+    el.className = 'ico' + (cls ? ' ' + cls : '');
+    el.setAttribute('aria-hidden', 'true');
+    el.innerHTML = SVG[name];
+    return el;
+  }
+
+  function avatar(name, size, host) {
+    const str = String(name == null ? '?' : name);
+    let hash = 0;
+    for (let i = 0; i < str.length; i++) hash = (hash * 31 + str.charCodeAt(i)) >>> 0;
+    const hue = hash % 360;
+    const el = h('span', { class: 'avatar' + (size ? ' ' + size : ''), 'aria-hidden': 'true', style: '--h:' + hue + ';--h2:' + ((hue + 45) % 360) },
+      (str.trim()[0] || '?'));
+    if (host) el.appendChild(icon('crown', 'crown'));
+    return el;
+  }
+
+  const RING_C = 2 * Math.PI * 18;
+  function ring(endsAt, totalSec) {
+    const el = h('span', { class: 'ring', 'data-endsat': endsAt, 'data-total': totalSec });
+    el.innerHTML = '<svg viewBox="0 0 44 44"><circle class="bgc" cx="22" cy="22" r="18"/><circle class="fg" cx="22" cy="22" r="18"/></svg><span class="t"></span>';
+    return el;
+  }
+
   function tick() {
     app.querySelectorAll('[data-endsat]').forEach((el) => {
-      const left = Math.max(0, Math.round((Number(el.dataset.endsat) - Date.now()) / 1000));
-      el.textContent = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
+      const ms = Math.max(0, Number(el.dataset.endsat) - Date.now());
+      const left = Math.round(ms / 1000);
+      const t = el.querySelector('.t') || el;
+      t.textContent = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
+      const fg = el.querySelector('.fg');
+      if (fg) {
+        const total = Number(el.dataset.total) * 1000 || Math.max(ms, 1000);
+        fg.style.strokeDashoffset = String(RING_C * (1 - Math.min(1, ms / total)));
+        el.classList.toggle('urgent', left > 0 && left <= 10);
+      }
     });
   }
   setInterval(tick, 500);
+
+  // ---------- motion helpers ----------
+  const reduceMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const buzz = (p) => { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) { /* unsupported */ } };
+
+  // Items animate in once: keys are committed only after they actually reach the DOM.
+  const seen = new Set();
+  function mark(el, key) {
+    el.dataset.k = key;
+    if (!seen.has(key)) el.classList.add('pop');
+    return el;
+  }
+  function commitSeen() {
+    app.querySelectorAll('[data-k]').forEach((el) => seen.add(el.dataset.k));
+  }
+
+  function confetti() {
+    if (reduceMotion()) return;
+    const colors = ['#ff4d6d', '#7c5cff', '#3ddc97', '#ffc857', '#4cc9f0', '#f72585'];
+    const box = h('div', { class: 'confetti', 'aria-hidden': 'true' });
+    for (let i = 0; i < 80; i++) {
+      const p = document.createElement('i');
+      p.style.cssText = 'left:' + (Math.random() * 100) + '%;background:' + colors[i % colors.length]
+        + ';--dx:' + ((Math.random() * 2 - 1) * 140) + 'px;--r:' + (Math.random() * 720 - 360) + 'deg'
+        + ';width:' + (6 + Math.random() * 6) + 'px;height:' + (8 + Math.random() * 10) + 'px'
+        + ';animation-duration:' + (2.6 + Math.random() * 2) + 's;animation-delay:' + (Math.random() * 0.7) + 's';
+      box.appendChild(p);
+    }
+    document.body.appendChild(box);
+    setTimeout(() => box.remove(), 6500);
+  }
+
+  function lossFx() {
+    if (reduceMotion()) return;
+    const f = h('div', { class: 'flash', 'aria-hidden': 'true' });
+    document.body.appendChild(f);
+    document.body.classList.add('shake');
+    setTimeout(() => { document.body.classList.remove('shake'); f.remove(); }, 950);
+  }
+
+  // ---------- sound (tiny synthesized effects, no files) ----------
+  const sfx = (function () {
+    let ctx = null;
+    let muted = localStorage.getItem('imposter.mute') === '1';
+    function ensure() {
+      if (ctx) return ctx;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try { ctx = new AC(); } catch (e) { ctx = null; }
+      return ctx;
+    }
+    function unlock() {
+      const c = ensure();
+      if (c && c.state === 'suspended') c.resume();
+    }
+    ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => window.addEventListener(ev, unlock, { passive: true }));
+    function tone(freq, at, dur, type, vol) {
+      if (!ctx || muted || ctx.state !== 'running') return;
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      const t = ctx.currentTime + at;
+      o.type = type || 'sine';
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol || 0.08, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g);
+      g.connect(ctx.destination);
+      o.start(t);
+      o.stop(t + dur + 0.03);
+    }
+    const seq = (notes, type, vol, gap, dur) => notes.forEach((f, i) => tone(f, i * gap, dur || 0.22, type, vol));
+    return {
+      get muted() { return muted; },
+      toggle() {
+        muted = !muted;
+        localStorage.setItem('imposter.mute', muted ? '1' : '0');
+        if (!muted) { unlock(); setTimeout(() => seq([660, 880], 'sine', 0.07, 0.09), 30); }
+        return muted;
+      },
+      tap() { tone(520, 0, 0.07, 'triangle', 0.04); },
+      turn() { seq([659, 880, 1175], 'sine', 0.08, 0.1); },
+      vote() { seq([440, 330], 'triangle', 0.07, 0.1); },
+      msg() { tone(760, 0, 0.09, 'sine', 0.04); },
+      win() { seq([523, 659, 784, 1047], 'triangle', 0.09, 0.13, 0.3); },
+      lose() { seq([392, 330, 262], 'sawtooth', 0.05, 0.2, 0.3); },
+      drum() { for (let i = 0; i < 9; i++) tone(120 - i * 4, i * (0.18 + i * 0.012), 0.14, 'sine', 0.1); },
+    };
+  })();
+  document.addEventListener('click', (e) => { if (e.target.closest && e.target.closest('.btn, .votebtn, .iconbtn')) sfx.tap(); });
+
+  function soundButton() {
+    const btn = h('button', { class: 'iconbtn', 'aria-label': 'Toggle sound', title: 'Toggle sound' });
+    const paint = () => { btn.replaceChildren(icon(sfx.muted ? 'soundOff' : 'soundOn')); };
+    btn.addEventListener('click', () => { sfx.toggle(); paint(); });
+    paint();
+    return btn;
+  }
+
+  // ---------- screen transitions ----------
+  let lastKey = null;
+  let fxTimer = null;
+
+  function viewKey() {
+    if (mode === 'online' && S) return 'o:' + S.phase + ':' + (S.game ? S.game.round : 0);
+    if (mode === 'local' && L) {
+      const g = L.game;
+      return 'l:' + L.step + ':' + (L.i || 0) + ':' + (g ? g.round + ':' + g.turn + ':' + g.vi : '');
+    }
+    return 'home';
+  }
+
+  function enterAnimate(key) {
+    const late = /:result:/.test(key);
+    let n = 0;
+    Array.from(app.children).forEach((el) => {
+      if (el.dataset.key === 'top') return;
+      el.style.setProperty('--i', Math.min(n, 10));
+      el.style.setProperty('--base', late && n > 0 ? '2.5s' : '0s');
+      n++;
+      el.classList.remove('enter');
+      void el.offsetWidth;
+      el.classList.add('enter');
+      const done = (e) => {
+        if (e.target !== el) return;
+        el.classList.remove('enter');
+        el.removeEventListener('animationend', done);
+      };
+      el.addEventListener('animationend', done);
+    });
+  }
+
+  // Win/lose moment, delayed so the name reel can land first.
+  function resultFx(won) {
+    sfx.drum();
+    clearTimeout(fxTimer);
+    fxTimer = setTimeout(() => {
+      if (won) { confetti(); sfx.win(); buzz([60, 40, 60, 40, 120]); } else { lossFx(); sfx.lose(); buzz(250); }
+    }, 2500);
+  }
+
+  // Word-pair teaser on the home screen.
+  setInterval(() => {
+    const el = document.querySelector('.pairtease');
+    if (!el || !Sh) return;
+    el.classList.add('swap');
+    setTimeout(() => {
+      const cats = Object.keys(Sh.WORDS);
+      const list = Sh.WORDS[cats[Math.floor(Math.random() * cats.length)]];
+      const p = list[Math.floor(Math.random() * list.length)];
+      const a = el.querySelector('.a');
+      const b = el.querySelector('.b');
+      if (a && b) { a.textContent = p[0]; b.textContent = p[1]; }
+      el.classList.remove('swap');
+    }, 350);
+  }, 2800);
 
   // ---------- session ----------
   const store = {
@@ -134,11 +341,34 @@
   });
   socket.on('disconnect', () => document.getElementById('banner').classList.remove('hidden'));
   socket.on('state', (st) => {
-    if (st.phase === 'reveal' && (!S || S.phase !== 'reveal')) showWord = false;
+    const prev = S;
+    if (st.phase === 'reveal' && (!S || S.phase !== 'reveal')) { showWord = false; seen.clear(); }
     S = st;
     mode = 'online';
     render();
+    notify(prev, st);
   });
+
+  // Sounds, haptics and the big result moment, driven by what changed since the last state.
+  function notify(prev, st) {
+    const g = st.game;
+    if (!g) return;
+    const pg = prev && prev.game;
+    const phaseChanged = !prev || prev.phase !== st.phase;
+    if (st.phase === 'clues' && g.currentTurnId === st.me && (phaseChanged || !pg || pg.currentTurnId !== st.me)) {
+      sfx.turn();
+      buzz([80, 40, 80]);
+    } else if (phaseChanged && st.phase === 'voting') sfx.vote();
+    else if (phaseChanged && st.phase === 'reveal') buzz(40);
+    if (phaseChanged && st.phase === 'result' && g.result) {
+      const iAmImposter = g.result.imposterId === st.me;
+      resultFx(g.result.winner === 'imposter' ? iAmImposter : !iAmImposter);
+    }
+    if (pg && g.chat.length > pg.chat.length) {
+      const m = g.chat[g.chat.length - 1];
+      if (m.playerId !== st.me) sfx.msg();
+    }
+  }
 
   function leaveRoom() {
     socket.emit('leave');
@@ -151,16 +381,20 @@
   // ---------- shared view pieces ----------
   function topbar(right) {
     return sec('top', { right: right ? right.sig : null }, h('div', { class: 'topbar' },
-      h('div', { class: 'logo' }, 'IMPOS', h('span', null, 'TER')),
-      h('div', { class: 'right' }, right ? right.node : null)));
+      h('div', { class: 'logo' }, icon('mask'), 'IMPOS', h('span', { class: 'alt' }, 'TER')),
+      h('div', { class: 'right' }, right ? right.node : null, soundButton())));
   }
 
   function playersCard(title, list, extra) {
     return h('div', { class: 'card' },
       h('div', { class: 'row' }, h('h3', null, title), h('div', { class: 'muted small', style: 'text-align:right' }, list.length + ' players')),
-      h('div', { class: 'players' }, list.map((p) => h('div', { class: 'player' + (p.turn ? ' turn' : '') + (p.off ? ' off' : '') },
-        p.name,
-        (p.tags || []).map((t) => h('span', { class: 'tag ' + (t.cls || '') }, t.text))))),
+      h('div', { class: 'players' }, list.map((p) => {
+        const el = h('div', { class: 'player' + (p.turn ? ' turn' : '') + (p.off ? ' off' : '') },
+          avatar(p.name, '', p.host),
+          p.name,
+          (p.tags || []).map((t) => h('span', { class: 'tag ' + (t.cls || '') }, t.text)));
+        return p.key ? mark(el, 'p:' + p.key) : el;
+      })),
       extra);
   }
 
@@ -176,19 +410,44 @@
       ids.forEach((id) => {
         const c = clues.find((x) => x.playerId === id && x.round === r);
         const now = !c && id === currentId && r === currentRound;
-        kids.push(h('div', { class: 'clue' + (now ? ' now' : '') },
-          h('span', null, nameOf(id)),
-          c ? h('b', null, c.text) : h('span', { class: 'pending' }, now ? 'thinking...' : '-')));
+        const row = h('div', { class: 'clue' + (now ? ' now' : '') },
+          h('span', { class: 'nm' }, avatar(nameOf(id), 'sm'), nameOf(id)),
+          c ? h('b', null, c.text)
+            : h('span', { class: 'pending' }, now ? ['thinking', h('span', { class: 'dots' }, h('i'), h('i'), h('i'))] : '-'));
+        kids.push(c ? mark(row, 'c:' + id + ':' + r + ':' + c.text) : row);
       });
     }
     return h('div', { class: 'card' }, h('h3', null, 'Clues'), h('div', { class: 'board' }, kids));
   }
 
+  // Bars that grow from zero; rows are { name, n }.
+  function voteRows(rows) {
+    const top = Math.max(1, ...rows.map((r) => r.n));
+    return rows.map((r, i) => h('div', { class: 'vrow' },
+      avatar(r.name, 'sm'),
+      h('span', { class: 'vname' }, r.name),
+      h('div', { class: 'bar' }, h('i', { style: '--w:' + ((r.n / top) * 100) + '%;--d:' + (i * 90) + 'ms' })),
+      h('b', null, r.n)));
+  }
+
+  // Slot-machine style reveal that lands on the imposter.
+  function suspenseCard(res, nameOf, ids) {
+    const others = ids.filter((id) => id !== res.imposterId);
+    const order = Sh.shuffle(others).concat(Sh.shuffle(others), [res.imposterId]);
+    return h('div', { class: 'card suspense' },
+      h('div', { class: 'muted' }, 'And the imposter was...'),
+      h('div', { class: 'slot' },
+        h('div', { class: 'reel', style: '--n:' + (order.length - 1) },
+          order.map((id) => h('div', { class: 'reel-item' }, avatar(nameOf(id), 'lg'), nameOf(id))))));
+  }
+
   function resultBlock(res, nameOf, ids) {
     const crew = res.winner === 'crew';
-    const rows = ids.map((id) => ({ id, n: res.counts[id] || 0 })).sort((a, b) => b.n - a.n);
+    const rows = ids.map((id) => ({ name: nameOf(id), n: res.counts[id] || 0 })).sort((a, b) => b.n - a.n);
     return [
+      suspenseCard(res, nameOf, ids),
       h('div', { class: 'banner-result ' + (crew ? 'crew' : 'imp') },
+        icon(crew ? 'trophy' : 'ghost', 'bico'),
         h('h2', null, crew ? 'CREW WINS' : 'IMPOSTER WINS'),
         h('p', null, res.reason)),
       h('div', { class: 'card' },
@@ -201,16 +460,44 @@
         res.guess != null ? h('p', { class: 'center' }, 'Imposter guessed: ', h('b', null, res.guess || '(nothing)')) : null),
       h('div', { class: 'card' },
         h('h3', null, 'Votes'),
-        rows.map((r) => h('div', { class: 'tablerow' }, h('span', null, nameOf(r.id)), h('b', null, r.n)))),
+        voteRows(rows)),
     ];
+  }
+
+  // 3D flip card. Flipping happens in place so the animation is never interrupted by a re-render.
+  function wordCard(word, category, open, onToggle) {
+    const el = h('div', { class: 'card wordcard' + (open ? ' flipped' : ''), role: 'button', tabindex: '0' },
+      h('div', { class: 'flip' },
+        h('div', { class: 'face front' },
+          icon('mask', 'wmask'),
+          h('div', { class: 'big' }, 'Tap to reveal your word'),
+          h('div', { class: 'small' }, 'Keep your screen private')),
+        h('div', { class: 'face back' },
+          h('div', { class: 'cat' }, 'Category: ' + category),
+          h('div', { class: 'big' }, word),
+          h('div', { class: 'small' }, 'Tap to hide'))));
+    const toggle = () => {
+      const v = !el.classList.contains('flipped');
+      el.classList.toggle('flipped', v);
+      if (onToggle) onToggle(v);
+    };
+    el.addEventListener('click', toggle);
+    el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+    return el;
   }
 
   // ---------- HOME ----------
   function homeView() {
+    const cats = Object.keys(Sh.WORDS);
+    const list = Sh.WORDS[cats[Math.floor(Math.random() * cats.length)]];
+    const pair = list[Math.floor(Math.random() * list.length)];
     return [
       sec('hero', null, h('div', { class: 'hero' },
+        icon('mask', 'mark'),
         h('h1', null, 'IMPOS', h('span', null, 'TER')),
-        h('p', null, 'The party word game. Everyone gets a word. One is different.'))),
+        h('p', null, 'The party word game. Everyone gets a word. One is different.'),
+        h('div', { class: 'pairtease' }, h('span', { class: 'a' }, pair[0]), h('span', { class: 'vs' }, 'vs'), h('span', { class: 'b' }, pair[1])),
+        h('p', { class: 'pairnote' }, 'Spot who got the odd word out.'))),
       sec('homeform', { code: drafts.code }, h('div', { class: 'card' },
         h('div', { class: 'field' }, h('label', null, 'Your name'), textInput('name', { maxlength: 16, placeholder: 'e.g. Ankur', onkeydown: onEnter(createRoom) })),
         h('button', { class: 'btn primary', onclick: createRoom }, 'Create online room'),
@@ -224,7 +511,7 @@
         h('button', { class: 'btn ghost', onclick: startLocalSetup }, 'Play by passing the device'))),
       sec('how', null, h('details', null,
         h('summary', null, 'How to play'),
-        h('ul', null,
+        h('ol', null,
           h('li', null, '3 to 20 players. Everybody sees a secret word from the same category.'),
           h('li', null, 'But one player\'s word is slightly different, and they do not know it. They only know they must blend in.'),
           h('li', null, 'Take turns giving a one-word clue. Do not say your word and do not repeat clues.'),
@@ -259,18 +546,15 @@
     };
     const out = [topbar(roomChip)];
 
-    const myWordCard = () => sec('word', { w: g.myWord, show: showWord, c: g.category, p: S.phase }, h('div', {
-      class: 'card wordcard' + (showWord ? '' : ' hide'),
-      onclick: () => { showWord = !showWord; render(); },
-    },
-    h('div', { class: 'cat' }, 'Category: ' + g.category),
-    h('div', { class: 'big' }, showWord ? g.myWord : 'Tap to reveal your word'),
-    h('div', { class: 'small' }, showWord ? 'Tap to hide' : 'Keep your screen private')));
+    const myWordCard = () => sec('word', { w: g.myWord, c: g.category, p: S.phase },
+      wordCard(g.myWord, g.category, showWord, (v) => { showWord = v; }));
 
     const chatSecs = () => [
       sec('chatlog', g.chat.length, h('div', { class: 'card' }, h('h3', null, 'Chat'),
         h('div', { class: 'chatlog' }, g.chat.length
-          ? g.chat.map((m) => h('div', { class: 'msg' }, h('b', null, m.name), m.text))
+          ? g.chat.map((m, i) => mark(h('div', { class: 'msg' + (m.playerId === S.me ? ' mine' : '') },
+            avatar(m.name, 'sm'),
+            h('div', { class: 'bub' }, h('b', null, m.name), m.text)), 'm:' + i + ':' + m.name + ':' + m.text))
           : h('div', { class: 'muted small' }, 'No messages yet. Ask questions, defend yourself!')))),
       sec('chatin', null, h('div', { class: 'row' },
         textInput('chat', { maxlength: 200, placeholder: 'Say something...', onkeydown: onEnter(sendChat) }),
@@ -286,10 +570,10 @@
       out.push(
         sec('code', S.code, h('div', { class: 'card' },
           h('div', { class: 'muted center small' }, 'Share this code with friends'),
-          h('div', { class: 'roomcode' }, S.code),
+          h('div', { class: 'roomcode' }, S.code.split('').map((ch, i) => h('span', { class: 'tile', style: '--n:' + i }, ch))),
           h('button', { class: 'btn ghost', onclick: shareLink }, 'Copy invite link'))),
         sec('lobbyplayers', S.players.map((p) => [p.id, p.name, p.connected]).concat(S.hostId), playersCard('Players', S.players.map((p) => ({
-          name: p.name, off: !p.connected,
+          key: p.id, host: p.id === S.hostId, name: p.name, off: !p.connected,
           tags: [p.id === S.hostId ? { text: 'host', cls: 'host' } : null, p.id === S.me ? { text: 'you' } : null].filter(Boolean),
         })))));
       out.push(sec('settings', { s: S.settings, host: isHost, n: full }, isHost ? settingsCard() : h('div', { class: 'card muted small center' },
@@ -313,7 +597,7 @@
         if (p.id === S.me) tags.push({ text: 'you' });
         if (!p.alive) tags.push({ text: 'out', cls: 'host' });
         if (S.phase === 'result') tags.push({ text: p.score + ' pts' });
-        return { name: p.name, off: !p.connected || !p.alive, turn: p.id === turnId, tags };
+        return { key: p.id, host: p.id === S.hostId, name: p.name, off: !p.connected || !p.alive, turn: p.id === turnId, tags };
       })));
 
     if (S.phase === 'reveal') {
@@ -327,7 +611,15 @@
         sec('readybtn', { r: me.ready, w: waiting, host: isHost }, h('div', { class: 'card' },
           me.ready
             ? h('p', { class: 'center muted' }, 'Waiting for ' + waiting + ' more player' + (waiting === 1 ? '' : 's') + '...')
-            : h('button', { class: 'btn primary', onclick: () => { showWord = false; socket.emit('ready'); } }, 'I\'ve seen my word'),
+            : h('button', {
+              class: 'btn primary',
+              onclick: () => {
+                showWord = false;
+                const wc = app.querySelector('.wordcard');
+                if (wc) wc.classList.remove('flipped');
+                socket.emit('ready');
+              },
+            }, 'I\'ve seen my word'),
           isHost && me.ready ? h('button', { class: 'btn ghost', onclick: () => socket.emit('forceContinue') }, 'Start without waiting') : null)),
         roster);
       return out;
@@ -339,9 +631,10 @@
         sec('clueinfo', { r: g.round, a: g.alive.length }, h('div', { class: 'card' },
           h('div', { class: 'row' }, h('h2', null, 'Clue time'), h('span', { class: 'chip fixed' }, S.settings.mode === 'elimination' ? 'Round ' + g.round + '  |  ' + g.alive.length + ' left' : 'Round ' + g.round)))),
         myWordCard(),
-        sec('clueinput', { my: myTurn, t: turnId, host: isHost }, h('div', { class: 'card' },
+        sec('clueinput', { my: myTurn, t: turnId, host: isHost }, h('div', { class: 'card' + (myTurn ? ' yourturn' : '') },
           myTurn
             ? [
+              h('span', { class: 'turnbadge' }, 'Your turn'),
               h('h3', null, 'Your turn! Give a one-word clue'),
               textInput('clue', { maxlength: 24, placeholder: 'One word...', onkeydown: onEnter(sendClue) }),
               h('button', { class: 'btn primary', onclick: sendClue }, 'Send clue'),
@@ -361,11 +654,12 @@
       const need = Math.floor(voters.length / 2) + 1;
       const mine = !!byId(S.me).wantsVote;
       out.push(
-        sec('discinfo', null, h('div', { class: 'card' },
-          h('div', { class: 'row' }, h('h2', null, 'Round ' + g.round + ' done'), h('span', { class: 'chip fixed' }, h('span', { class: 'timer', 'data-endsat': g.endsAt }, ''))),
+        sec('discinfo', g.endsAt, h('div', { class: 'card' },
+          h('div', { class: 'row' }, h('h2', null, 'Round ' + g.round + ' done'), h('div', { class: 'fixed' }, ring(g.endsAt, S.settings.discussion))),
           h('p', { class: 'muted small' }, 'Who gave a suspicious clue? Talk it out, then decide. If most players are ready to vote, voting starts. When the timer ends without a majority, another clue round begins.'))),
         sec('wantvote', { m: mine, w: wanting, n: need, v: voters.length, i: iAmIn, host: isHost }, h('div', { class: 'card' },
           h('div', { class: 'center' }, h('b', null, wanting + ' of ' + voters.length + ' ready to vote'), h('span', { class: 'muted small' }, '  (' + need + ' needed)')),
+          h('div', { class: 'meter' }, h('i', { style: 'width:' + (voters.length ? (wanting / voters.length) * 100 : 0) + '%' })),
           iAmIn
             ? h('button', { class: 'btn ' + (mine ? 'ghost' : 'primary'), onclick: () => socket.emit('wantVote', !mine) }, mine ? 'Not ready yet, take back' : 'Ready to vote')
             : h('p', { class: 'center muted small' }, 'You are out of the game.'),
@@ -383,8 +677,8 @@
       const iAmIn = g.alive.includes(S.me);
       const elim = S.settings.mode === 'elimination';
       out.push(
-        sec('voteinfo', { in: iAmIn, e: elim }, h('div', { class: 'card' },
-          h('div', { class: 'row' }, h('h2', null, elim ? 'Vote someone out' : 'Vote'), h('span', { class: 'chip fixed' }, h('span', { class: 'timer', 'data-endsat': g.endsAt }, ''))),
+        sec('voteinfo', { in: iAmIn, e: elim, t: g.endsAt }, h('div', { class: 'card' },
+          h('div', { class: 'row' }, h('h2', null, elim ? 'Vote someone out' : 'Vote'), h('div', { class: 'fixed' }, ring(g.endsAt, VOTE_SECONDS))),
           h('p', { class: 'muted small' }, iAmIn
             ? (elim ? 'The player with the most votes is eliminated. A tie means nobody goes. You can change your vote until everyone has voted.' : 'Who is the imposter? You can change your vote until everyone has voted.')
             : 'You are out of the game. Watch the others vote.'))),
@@ -392,7 +686,15 @@
           iAmIn ? S.players.filter((p) => p.id !== S.me && g.alive.includes(p.id)).map((p) => h('button', {
             class: 'votebtn' + (g.myVote === p.id ? ' sel' : ''),
             onclick: () => socket.emit('vote', p.id, (r) => r && r.error && toast(r.error)),
-          }, h('span', null, p.name), g.myVote === p.id ? h('span', { class: 'tag ok' }, 'your vote') : null)) : null)),
+          }, avatar(p.name), h('span', { class: 'nm' }, p.name),
+          g.myVote === p.id ? h('span', { class: 'chk' }, icon('check')) : null)) : null)),
+        sec('voteprog', S.players.filter((p) => p.alive && p.connected).map((p) => p.voted), (function () {
+          const voters = S.players.filter((p) => p.alive && p.connected);
+          const done = voters.filter((p) => p.voted).length;
+          return h('div', { class: 'card' },
+            h('div', { class: 'center small' }, h('b', null, done + ' of ' + voters.length), ' votes in'),
+            h('div', { class: 'meter' }, h('i', { style: 'width:' + (voters.length ? (done / voters.length) * 100 : 0) + '%' })));
+        })()),
         myWordCard(),
         sec('board', { c: g.clues }, clueBoard(g.order, g.clues, 0, null, null, nameOf)),
         ...chatSecs(),
@@ -403,14 +705,14 @@
 
     if (S.phase === 'voteResult') {
       const lv = g.lastVote;
-      const rows = S.players.filter((p) => lv.counts[p.id] != null).map((p) => ({ n: p.name, c: lv.counts[p.id] })).sort((a, b) => b.c - a.c);
+      const rows = S.players.filter((p) => lv.counts[p.id] != null).map((p) => ({ name: p.name, n: lv.counts[p.id] })).sort((a, b) => b.n - a.n);
       out.push(
-        sec('vr', lv, h('div', { class: 'card' },
-          h('div', { class: 'row' }, h('h2', null, lv.eliminatedId ? nameOf(lv.eliminatedId) + ' is out!' : 'Tie - nobody is out'), h('span', { class: 'chip fixed' }, h('span', { class: 'timer', 'data-endsat': g.endsAt }, ''))),
+        sec('vr', [lv, g.endsAt], h('div', { class: 'card' },
+          h('div', { class: 'row' }, h('h2', null, lv.eliminatedId ? nameOf(lv.eliminatedId) + ' is out!' : 'Tie - nobody is out'), h('div', { class: 'fixed' }, ring(g.endsAt, RESULT_SECONDS))),
           h('p', null, lv.eliminatedId
             ? nameOf(lv.eliminatedId) + ' was NOT the imposter. The imposter is still among the ' + lv.remaining + ' players left.'
             : 'The vote was tied, so everyone stays. The imposter is still among the ' + lv.remaining + ' players left.'),
-          rows.map((r) => h('div', { class: 'tablerow' }, h('span', null, r.n), h('b', null, r.c))))),
+          voteRows(rows))),
         sec('board', { c: g.clues }, clueBoard(g.order, g.clues, 0, null, null, nameOf)),
         hostBtn('nextround', 'Next round', 'forceContinue', 'primary'),
         roster);
@@ -420,7 +722,7 @@
     if (S.phase === 'guess') {
       const imGuesser = g.guesserId === S.me;
       out.push(
-        sec('guessinfo', { me: imGuesser }, h('div', { class: 'card' },
+        sec('guessinfo', { me: imGuesser, t: g.endsAt }, h('div', { class: 'card' + (imGuesser ? ' danger' : '') },
           imGuesser
             ? [
               h('h2', null, 'You were caught!'),
@@ -433,7 +735,7 @@
               h('h2', null, nameOf(g.guesserId) + ' was the imposter!'),
               h('p', { class: 'muted' }, 'The group caught them, but they get one last guess at the crew\'s word. If they get it right, they steal the win...'),
             ],
-          h('div', { class: 'center' }, h('span', { class: 'timer', 'data-endsat': g.endsAt }, '')))),
+          h('div', { class: 'center' }, ring(g.endsAt, GUESS_SECONDS)))),
         sec('board', { c: g.clues }, clueBoard(g.order, g.clues, 0, null, null, nameOf)),
         isHost ? sec('skipguess', null, h('button', { class: 'btn ghost small', onclick: () => socket.emit('forceContinue') }, 'Skip guess')) : sec('noskip', null, h('div')));
       return out;
@@ -446,7 +748,8 @@
         sec('board', { c: g.clues }, clueBoard(g.order, g.clues, 0, null, null, nameOf)),
         sec('score', S.players.map((p) => [p.id, p.score]), h('div', { class: 'card' },
           h('h3', null, 'Scoreboard'),
-          S.players.slice().sort((a, b) => b.score - a.score).map((p) => h('div', { class: 'tablerow' }, h('span', null, p.name), h('b', null, p.score))))),
+          S.players.slice().sort((a, b) => b.score - a.score).map((p, i) => h('div', { class: 'tablerow' },
+            h('span', null, avatar(p.name, 'sm'), p.name, i === 0 && p.score > 0 ? icon('crown', 'medal') : null), h('b', null, p.score))))),
         sec('again', { host: isHost }, isHost
           ? h('button', { class: 'btn primary', onclick: () => socket.emit('playAgain') }, 'Play again')
           : h('div', { class: 'muted center' }, 'Waiting for the host to start another round...')));
@@ -553,6 +856,7 @@
     if (L.step === 'pass') {
       return wrap(h('div', { class: 'card passcard' },
         h('p', { class: 'muted' }, 'Pass the device to'),
+        avatar(nameOf(L.i), 'xl'),
         h('div', { class: 'who' }, nameOf(L.i)),
         h('p', { class: 'muted small' }, 'Only ' + nameOf(L.i) + ' should look at the screen.'),
         h('button', { class: 'btn primary', onclick: () => { L.step = 'word'; render(); } }, 'I\'m ' + nameOf(L.i) + ' - show my word')));
@@ -560,11 +864,10 @@
 
     if (L.step === 'word') {
       const last = L.i === n - 1;
+      const card = wordCard(g.words[L.i], g.category, false);
+      setTimeout(() => card.classList.add('flipped'), 450);
       return wrap(
-        h('div', { class: 'card wordcard' },
-          h('div', { class: 'cat' }, 'Category: ' + g.category),
-          h('div', { class: 'big' }, g.words[L.i]),
-          h('div', { class: 'small' }, 'Remember it, then hide it.')),
+        card,
         h('div', { class: 'card' },
           h('p', { class: 'muted small center' }, 'Someone\'s word is a little different. Give clues without saying your word.'),
           h('button', { class: 'btn primary', onclick: () => { if (last) { L.step = 'clues'; } else { L.i++; L.step = 'pass'; } render(); } },
@@ -577,7 +880,7 @@
         h('div', { class: 'card' },
           h('div', { class: 'row' }, h('h2', null, 'Clue time'), h('span', { class: 'chip fixed' }, L.mode === 'elimination' ? 'Round ' + g.round + '  |  ' + g.alive.length + ' left' : 'Round ' + g.round)),
           h('div', { class: 'passcard', style: 'padding:8px 0' },
-            h('p', { class: 'muted' }, 'It\'s'), h('div', { class: 'who' }, nameOf(cur)), h('p', { class: 'muted' }, 'turn')),
+            h('p', { class: 'muted' }, 'It\'s'), avatar(nameOf(cur), 'lg'), h('div', { class: 'who' }, nameOf(cur)), h('p', { class: 'muted' }, 'turn')),
           h('p', { class: 'muted small center' }, 'Say a one-word clue out loud, or type it below.'),
           h('input', { type: 'text', id: 'lclue', placeholder: 'Clue (optional)', maxlength: 24, autocomplete: 'off', onkeydown: onEnter(localClue) }),
           h('button', { class: 'btn primary', onclick: localClue }, 'Done')),
@@ -597,6 +900,7 @@
     if (L.step === 'votepass') {
       return wrap(h('div', { class: 'card passcard' },
         h('p', { class: 'muted' }, 'Pass the device to'),
+        avatar(nameOf(voter), 'xl'),
         h('div', { class: 'who' }, nameOf(voter)),
         h('p', { class: 'muted small' }, 'Time to vote in private.'),
         h('button', { class: 'btn primary', onclick: () => { L.step = 'vote'; L.pick = null; render(); } }, 'I\'m ' + nameOf(voter) + ' - let me vote')));
@@ -608,7 +912,7 @@
         h('div', { class: 'votes' }, L.names.map((nm, i) => i === voter || !g.alive.includes(i) ? null : h('button', {
           class: 'votebtn' + (L.pick === i ? ' sel' : ''),
           onclick: () => { L.pick = i; render(); },
-        }, nm))),
+        }, avatar(nm), h('span', { class: 'nm' }, nm), L.pick === i ? h('span', { class: 'chk' }, icon('check')) : null))),
         h('button', { class: 'btn primary', disabled: L.pick == null, onclick: localVote }, 'Confirm vote')));
     }
 
@@ -619,7 +923,7 @@
       return wrap(h('div', { class: 'card' },
         h('h2', null, out ? nameOf(lv.eliminated) + ' is out!' : 'Tie - nobody is out'),
         h('p', null, (out ? nameOf(lv.eliminated) + ' was NOT the imposter.' : 'The vote was tied, so everyone stays.') + ' The imposter is still among the ' + g.alive.length + ' players left.'),
-        rows.map((r) => h('div', { class: 'tablerow' }, h('span', null, r.n), h('b', null, r.c))),
+        voteRows(rows.map((r) => ({ name: r.n, n: r.c }))),
         h('button', { class: 'btn primary', onclick: localNextRound }, 'Next round')),
         clueBoard(g.order.map(String), g.clues, 0, null, null, nameOf));
     }
@@ -645,6 +949,7 @@
   }
 
   function localStart() {
+    seen.clear();
     L.names = L.names.map((nm, i) => nm.trim() || 'Player ' + (i + 1));
     const w = Sh.pickWords(L.category);
     const n = L.names.length;
@@ -740,6 +1045,7 @@
     };
     L.step = 'result';
     render();
+    resultFx(winner === 'crew');
   }
 
   // ---------- render ----------
@@ -751,6 +1057,13 @@
     // Local screens re-render fully on every step; force replacement.
     if (mode === 'local') nodes.forEach((n) => { n.dataset.sig = String(Math.random()); });
     patch(nodes);
+    commitSeen();
+    const key = viewKey();
+    if (key !== lastKey) {
+      lastKey = key;
+      if (!/:result:/.test(key)) clearTimeout(fxTimer);
+      enterAnimate(key);
+    }
   }
 
   render();
